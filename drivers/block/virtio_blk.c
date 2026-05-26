@@ -331,6 +331,11 @@ static inline u8 virtblk_vbr_status(struct virtblk_req *vbr)
 	return *((u8 *)&vbr->in_hdr + vbr->in_hdr_len - 1);
 }
 
+static inline void virtblk_vbr_set_status(struct virtblk_req *vbr, u8 status)
+{
+	*((u8 *)&vbr->in_hdr + vbr->in_hdr_len - 1) = status;
+}
+
 static inline void virtblk_request_done(struct request *req)
 {
 	struct virtblk_req *vbr = blk_mq_rq_to_pdu(req);
@@ -1568,20 +1573,82 @@ out:
 	return err;
 }
 
+/*
+ * Cancel incomplete requests. This is called from the busy iterator to clear
+ * pending requests of a broken device.
+ */
+static bool virtblk_cancel_request(struct request *req, void *data)
+{
+	struct virtblk_req *vbr = blk_mq_rq_to_pdu(req);
+
+	if (!blk_mq_request_completed(req)) {
+		virtblk_vbr_set_status(vbr, VIRTIO_BLK_S_IOERR);
+		blk_mq_complete_request(req);
+	}
+
+	return true;
+}
+
+/*
+ * Handle removal of a device that reports VIRTIO_CONFIG_S_NEEDS_RESET.
+ * Such a device will not complete pending descriptors, they have to be flushed
+ * before freeze.
+ *
+ * Caller must not hold vdev_mutex.
+ */
+static void virtblk_quiesce_broken_device(struct virtio_blk *vblk)
+{
+	struct virtio_device *vdev = vblk->vdev;
+	struct request_queue *q = vblk->disk->queue;
+
+	/*
+	 * Mark the disk dead so new submitters fail at blk_queue_enter and
+	 * start a queue freeze to be drained by blk_mq_freeze_queue_wait.
+	 */
+	blk_mark_disk_dead(vblk->disk);
+	blk_mq_quiesce_queue(q);
+
+	mutex_lock(&vblk->vdev_mutex);
+	/* Serialize with virtblk_config_changed_work() before resetting. */
+	flush_work(&vblk->config_work);
+	virtio_break_device(vdev);
+	virtio_synchronize_cbs(vdev);
+	virtio_reset_device(vdev);
+	mutex_unlock(&vblk->vdev_mutex);
+
+	/* Cancel everything blk-mq already handed to the driver. */
+	blk_mq_tagset_busy_iter(&vblk->tag_set, virtblk_cancel_request, vblk);
+	blk_mq_tagset_wait_completed_request(&vblk->tag_set);
+
+	/*
+	 * Unquiesce so the dispatcher hands reqs to virtio_queue_rq to be
+	 * completed with -EIO.
+	 */
+	blk_mq_unquiesce_queue(q);
+	blk_mq_freeze_queue_wait(q);
+}
+
 static void virtblk_remove(struct virtio_device *vdev)
 {
 	struct virtio_blk *vblk = vdev->priv;
+	bool needs_reset;
 
 	/* Make sure no work handler is accessing the device. */
 	flush_work(&vblk->config_work);
+
+	needs_reset = vdev->config->get_status(vdev) &
+		VIRTIO_CONFIG_S_NEEDS_RESET;
+
+	if (needs_reset)
+		virtblk_quiesce_broken_device(vblk);
 
 	del_gendisk(vblk->disk);
 	blk_mq_free_tag_set(&vblk->tag_set);
 
 	mutex_lock(&vblk->vdev_mutex);
 
-	/* Stop all the virtqueues. */
-	virtio_reset_device(vdev);
+	if (!needs_reset)
+		virtio_reset_device(vdev);
 
 	/* Virtqueues are stopped, nothing can use vblk->vdev anymore. */
 	vblk->vdev = NULL;
