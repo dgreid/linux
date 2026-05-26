@@ -473,6 +473,7 @@ static bool virtblk_prep_rq_batch(struct request *req)
 static void virtblk_add_req_batch(struct virtio_blk_vq *vq,
 		struct rq_list *rqlist)
 {
+	struct rq_list fail_list = {};
 	struct request *req;
 	unsigned long flags;
 	bool kick;
@@ -486,8 +487,13 @@ static void virtblk_add_req_batch(struct virtio_blk_vq *vq,
 		err = virtblk_add_req(vq->vq, vbr);
 		if (err) {
 			virtblk_unmap_data(req, vbr);
-			virtblk_cleanup_cmd(req);
-			blk_mq_requeue_request(req, true);
+			/* Requeue transient errors; a broken vq returns -EIO. */
+			if (err == -ENOSPC || err == -ENOMEM) {
+				virtblk_cleanup_cmd(req);
+				blk_mq_requeue_request(req, true);
+			} else {
+				rq_list_add_tail(&fail_list, req);
+			}
 		}
 	}
 
@@ -496,6 +502,9 @@ static void virtblk_add_req_batch(struct virtio_blk_vq *vq,
 
 	if (kick)
 		virtqueue_notify(vq->vq);
+
+	while ((req = rq_list_pop(&fail_list)))
+		blk_mq_end_request(req, virtblk_fail_to_queue(req, -EIO));
 }
 
 static void virtio_queue_rqs(struct rq_list *rqlist)
